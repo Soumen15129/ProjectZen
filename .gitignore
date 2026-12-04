@@ -29,6 +29,10 @@ __pycache__/
 storage/documents.db
 storage/document_store/
 
+# Data Migration Strategy fact sheets and per-deck records: they quote client
+# source documents verbatim.
+storage/dm_strategy/
+
 # Claude Agent SDK scratch cwd (llm_client.py) — sandboxes the CLI, never
 # holds anything worth keeping
 middleware/.llm_scratch/
