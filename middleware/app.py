@@ -720,6 +720,9 @@ async def _route_generate(req: GenerateRequest, request: Request):
     # the pipeline at all — the same class of failure as a section silently missing
     # from the deliverable. See input_merge.py.
     input_text, input_report, input_parts = await _resolve_inputs(req)
+    # The attached files exactly as extracted, before Delta Update prepends the
+    # previous version. Only the Data Migration Strategy engine reads this.
+    _raw_input_parts = list(input_parts or [])
 
     # ── Delta Update: the previous version is an INPUT, not an instruction ────
     #
@@ -925,6 +928,51 @@ async def _route_generate(req: GenerateRequest, request: Request):
             f"{_tmpl_name or 'this template'} → Reference File\n"
             "  • This page — Adhoc Generate → 03 Reference File (Style & Structure)"))
 
+    # ── A STRICT TEMPLATE IS BUILT IN FULL OR NOT AT ALL (RAID log, onboarding) ─
+    #
+    # Templates in adhoc_pipeline.STRICT_OUTPUT_NODES are never downgraded — no
+    # single-shot plan, no plain renderer; a failure is refused with its reason
+    # (see the pipeline and authoring steps below). These two missing inputs make
+    # the full build impossible from the start, so they are refused here, before
+    # anything is spent. Every other template is untouched.
+    try:
+        import adhoc_pipeline as _ap
+        _strict = _ap.strict_output(req.nodeId or "")
+    except Exception:
+        _strict = False
+    _strict_name = _tmpl_name or "document"
+    if _strict and not grounding_path:
+        raise HTTPException(400, (
+            f"No reference template is attached, so the {_strict_name} cannot be "
+            f"built. Its columns, ID pattern and value style come from the "
+            f"reference, and without one the result would follow no agreed format.\n\n"
+            "Attach a reference in either place:\n"
+            "  • Admin — Template Config (Adhoc) → "
+            f"{_strict_name} → Reference File\n"
+            "  • This page — Adhoc Generate → 03 Reference File (Style & Structure)"))
+    if _strict and not input_text.strip():
+        raise HTTPException(400, (
+            f"No contract is attached, so the {_strict_name} cannot be built. Its "
+            "content is drawn from the source document — scope, modules, countries, "
+            "assumptions and responsibilities — and a document written from the "
+            "prompt alone would be invented.\n\n"
+            "Attach the SOW or SP51 under Adhoc Generate → 02 Input File, then "
+            "generate again."))
+
+    # ── Data Migration Strategy: its own engine (facts -> checked fills -> deck) ──
+    # Gated on its node id and .pptx; every other template continues below unchanged.
+    try:
+        import dm_strategy as _dm
+        _is_dm = _dm.applies(req.nodeId or "", _tmpl_name, req.outputFormat)
+    except Exception:
+        _is_dm = False
+    if _is_dm:
+        return await _handle_dm_strategy(
+            req, request, template_name=_tmpl_name or _dm.TEMPLATE_NAME,
+            grounding_path=grounding_path, admin_prompt=admin_prompt,
+            input_parts=_raw_input_parts, input_report=input_report,
+            format_note=format_note, delta_source=_delta_source)
+
     # Admin guidance leads, the user's own prompt follows and therefore wins on any
     # point they contradict — the user is describing their project, the admin is
     # describing the house style.
@@ -972,7 +1020,19 @@ async def _route_generate(req: GenerateRequest, request: Request):
             from quality.refusal import is_refusal
             if is_refusal(_pe):
                 raise HTTPException(503, str(_pe)[:300])
+            if _strict:
+                raise HTTPException(503, _ap.strict_failure_message(
+                    _strict_name,
+                    "quality pipeline (research, planning, writing and review)",
+                    f"{type(_pe).__name__}: {str(_pe)[:200]}"))
             print(f"   [adhoc] pipeline error ({str(_pe)[:110]}); single-shot")
+
+    if plan is None and _strict:
+        # Reached only when the pipeline never ran (no "Template:" line, or a format
+        # it does not serve). The single-shot path below is what this refuses.
+        raise HTTPException(503, _ap.strict_failure_message(
+            _strict_name, "quality pipeline",
+            "it did not run for this request"))
 
     if plan is None:
         plan = await get_content_plan(
@@ -1103,6 +1163,24 @@ async def _route_generate(req: GenerateRequest, request: Request):
                     _rl2.record_error(_ae, where="authoring")
                 except Exception:
                     pass
+
+        if not _authored and _strict:
+            # A strict template is never handed to the plain renderer: its file would
+            # carry the right rows but none of the register's formatting, dropdowns or
+            # typed dates — thinner than what the user asked for, and withheld.
+            try:
+                import runlog as _rl6
+                _rl6.emit("strict_refused", stage="authoring",
+                          reason=_author_why or "authoring was not attempted",
+                          rows_planned=sum(len(s.get("rows") or [])
+                                           for s in (plan.get("sheets") or [])
+                                           if isinstance(s, dict)))
+            except Exception:
+                pass
+            raise HTTPException(503, _ap.strict_failure_message(
+                _strict_name, "file builder",
+                _author_why or ("it is switched off for this format"
+                                if pipeline_model else "the quality pipeline did not run")))
 
         if not _authored:
             # ── A DECK IS CLONED FROM ITS REFERENCE, OR IT IS NOT PRODUCED ──────
@@ -1240,6 +1318,104 @@ async def _route_generate(req: GenerateRequest, request: Request):
         # Present only for a Delta Update: which version this is and what it came
         # from. null on a New Generation, so the UI can tell the two apart.
         "version":      _version_info,
+    }
+
+
+async def _handle_dm_strategy(req: GenerateRequest, request: Request, *, template_name: str,
+                              grounding_path: str, admin_prompt: str,
+                              input_parts: List[Dict[str, Any]], input_report: Dict[str, Any],
+                              format_note: str, delta_source: Optional[Dict[str, Any]]):
+    """
+    The Data Migration Strategy deck (see dm_strategy.py). Built in full from the
+    reference template or refused with its reason — never a thinner fallback file.
+    Saved and versioned exactly like every other adhoc document.
+    """
+    import dm_strategy
+    from quality.refusal import is_refusal
+
+    if not grounding_path or not grounding_path.lower().endswith(".pptx"):
+        raise HTTPException(400, (
+            "The Data Migration Strategy is built from its PowerPoint template, and no .pptx "
+            "template is attached.\n\nAttach it under Admin — Template Config (Adhoc) → "
+            f"{template_name} → Reference File."))
+
+    version = 1
+    if delta_source is not None:
+        try:
+            version = int((await next_adhoc_version(delta_source["id"]))["version"])
+        except Exception:
+            version = 2
+
+    out_name = make_file_name(template_name, "pptx")
+    out_path = str(STORE_DIR / out_name)
+    try:
+        summary = await dm_strategy.generate(
+            reference_path=grounding_path, inputs=input_parts, out_path=out_path,
+            admin_prompt=admin_prompt, user_prompt=req.userPrompt or "", version=version,
+            delta_file_name=(delta_source or {}).get("file_name"),
+            change_text=req.deltaChangeText or "")
+    except dm_strategy.DmRefused as exc:
+        raise HTTPException(exc.status, exc.message)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if is_refusal(exc):
+            raise HTTPException(503, str(exc)[:300])
+        try:
+            import runlog as _rl
+            _rl.record_error(exc, where="dm_strategy")
+        except Exception:
+            pass
+        raise HTTPException(503, (
+            "The Data Migration Strategy could not be generated, so nothing has been "
+            "produced.\n\n"
+            f"Reason: {type(exc).__name__}: {str(exc)[:240]}\n\n"
+            "Generate again — a timeout or a busy service is often transient."))
+
+    size_kb = round(os.path.getsize(out_path) / 1024, 1)
+    try:
+        content_summary = extract_text(out_path, "pptx")[:8000]
+    except Exception:
+        content_summary = f"Title: {template_name}"
+    doc_id = str(uuid.uuid4())
+    await save_document(
+        id=doc_id, file_name=out_name, template=template_name, output_format="pptx",
+        file_path=out_path, size_kb=size_kb, username=req.username or "unknown",
+        content_summary=content_summary,
+    )
+    try:
+        dm_strategy.finish_record(out_name, summary)
+    except Exception as exc:
+        # The deck is saved; only a later revision of it would miss its facts.
+        print(f"   [dm] record not saved: {str(exc)[:110]}")
+
+    version_info = None
+    if delta_source is not None:
+        try:
+            v = await next_adhoc_version(delta_source["id"])
+            await save_adhoc_version(
+                doc_id=doc_id, root_id=v["root_id"], parent_id=delta_source["id"],
+                version=v["version"], delta_notes=(req.deltaChangeText or "")[:2000])
+            version_info = {"version": v["version"], "basedOn": delta_source.get("file_name"),
+                            "basedOnId": delta_source["id"]}
+        except Exception as exc:
+            print(f"   [delta] lineage not recorded: {str(exc)[:110]}")
+
+    base_url = str(request.base_url).rstrip("/")
+    return {
+        "success":      True,
+        "fileId":       doc_id,
+        "fileName":     out_name,
+        "outputFormat": "pptx",
+        "sizeKB":       size_kb,
+        "downloadUrl":  f"{base_url}/download/{doc_id}?name={out_name}",
+        "preview":      (f"✅ File ready!\nFile: {out_name}\nSize: {size_kb} KB | Format: PPTX\n\n"
+                         + dm_strategy.preview_lines(summary)
+                         + (f"\n\nℹ {format_note}" if format_note else "")),
+        "inputReport":  input_report,
+        "formatNote":   format_note or None,
+        "authoring":    {"used": False, "note": None},
+        "version":      version_info,
     }
 
 

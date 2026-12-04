@@ -33,7 +33,7 @@ jobs:
       - name: Block client-data directories
         run: |
           echo "Scanning tracked files for client data..."
-          HITS=$(git ls-files | grep -Ei '^(Input/|REF FILE/|GENERATED OUTPUT/|CLAUDE DESKTOP GENERATED/|PRESENTATION/|LOG/|storage/runlogs/|storage/document_store/)' || true)
+          HITS=$(git ls-files | grep -Ei '^(Input/|REF FILE/|GENERATED OUTPUT/|CLAUDE DESKTOP GENERATED/|PRESENTATION/|LOG/|storage/runlogs/|storage/document_store/|storage/dm_strategy/)' || true)
           if [ -n "$HITS" ]; then
             echo "::error::Client data is tracked in git. These paths must stay local-only."
             echo "$HITS"

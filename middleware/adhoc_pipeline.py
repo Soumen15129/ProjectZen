@@ -44,6 +44,8 @@ rework, authoring — applies unchanged.
 
 FAILS OPEN. Any error anywhere returns None and the caller falls straight back to the
 original single-shot path. A worse document is bad; no document is worse.
+The one exception is STRICT_OUTPUT_NODES (the RAID log), where the error is raised so
+the caller can withhold the document and say why.
 """
 
 import json
@@ -81,6 +83,9 @@ def synth_node(template: str, node_id: str = "") -> Dict[str, Any]:
         "trigger": "Requested directly by the user (adhoc generation)",
         "notes": "",
     }
+    # A template with no graph node of its own still describes itself. Applied
+    # first, so the graph wins if it ever gains the node.
+    node.update(_ADHOC_NODE_META.get(node_id or "", {}))
     if node_id:
         try:
             from knowledge_graph import get_node
@@ -127,16 +132,344 @@ def model_for(node: Dict[str, Any]) -> str:
         return "claude-opus-4-8"
 
 
-# Workbooks whose cells hold full sentences (objectives, test steps). Every other
-# template and format keeps the shared 120-character cell limit.
-LONG_CELL_NODES = frozenset({"test-script"})
+# Workbooks whose cells hold full sentences (objectives, test steps, RAID
+# descriptions). Every other template and format keeps the shared 120-character
+# cell limit.
+LONG_CELL_NODES = frozenset({"test-script", "raid-log"})
 LONG_CELL_CHARS = 1000
 
 
 def register_workbook(node_id: str, output_format: str) -> bool:
-    """A LONG_CELL_NODES workbook: one Scenario / Case / Step register, never a tab
-    per module."""
+    """A LONG_CELL_NODES workbook: one register (test cases, RAID items), never a
+    tab per module."""
     return (node_id or "") in LONG_CELL_NODES and (output_format or "").lower() == "xlsx"
+
+
+# ── RAID Log ─────────────────────────────────────────────────────────────────
+#
+# A baseline RAIDD log (Risks, Assumptions, Issues, Decisions, Dependencies) mined
+# from the contract. Its reference is a BLANK template — one sheet, 36 columns, one
+# example row — so the generic rules that work for Project Plan work against it:
+# depth measured from the reference reads "1 row", the format floors demand six
+# sheets, the status rule forces Confirmed / TBC / Out of Scope, and the scope
+# ceiling injects 'Out of Scope' rows. Everything below replaces those, for this
+# node only. Not a knowledge-graph node: cascade has its own 'risk-log'.
+RAID_NODE = "raid-log"
+
+# The Onboarding & Communication deck — see its own section below.
+ONBOARDING_NODE = "onboarding-comms"
+
+# Adhoc templates whose output is withheld rather than downgraded: when the full
+# pipeline or the file builder cannot finish, the user gets the reason and no file,
+# never the single-shot plan or the plain renderer. Read by app.py.
+STRICT_OUTPUT_NODES = frozenset({RAID_NODE, ONBOARDING_NODE})
+
+# The depth floor scales with the contract. A flat number cannot fit both an
+# 11-module SOW (65-80 real items) and a 2-module one (~25), so: 5 items per
+# in-scope module, never below 20, never above 60. Below the floor the structure
+# reviewer sends the log back for one more pass ("add the missing detail, do not
+# pad"); it never blocks.
+RAID_ROWS_PER_MODULE = 5
+RAID_MIN_ROWS = 20
+RAID_MAX_ROWS_FLOOR = 60
+
+RAID_WORKSTREAMS = ("1 - Process", "2 - Technology", "3 - Data Migration",
+                    "4 - Integration", "5 - Testing", "6 - Change & Training",
+                    "7 - PMO & Governance")
+
+
+# What the generator prints under DOCUMENT METADATA for adhoc templates that have
+# no knowledge-graph node. Tier is left at synth_node's T2, which selects Opus.
+_ADHOC_NODE_META = {
+    RAID_NODE: {
+        "type": "Register", "phase": "Initiate", "owner": "PMO / Delivery Lead",
+        "notes": ("Baseline RAIDD log (Risks, Assumptions, Issues, Decisions, "
+                  "Dependencies) mined from the contract (SOW / SP51)"),
+    },
+    ONBOARDING_NODE: {
+        "type": "Presentation", "phase": "Initiate",
+        "owner": "Delivery Manager / PMO",
+        "notes": ("Project-team onboarding pack for new team members, tailored from "
+                  "the contract (SOW / SP51) on the reference deck"),
+    },
+}
+
+
+def raid_log(node_id: str, output_format: str) -> bool:
+    """The RAID Log template, as a workbook."""
+    return (node_id or "") == RAID_NODE and (output_format or "").lower() == "xlsx"
+
+
+def strict_output(node_id: str) -> bool:
+    """True for templates that must fail with a reason rather than fall back."""
+    return (node_id or "").strip() in STRICT_OUTPUT_NODES
+
+
+def raid_row_floor(project_ctx: Optional[Dict[str, Any]]) -> int:
+    """Minimum RAID rows for this contract: 5 per in-scope module, 20..60."""
+    mods = [m for m in ((project_ctx or {}).get("in_scope_modules") or []) if m]
+    return max(RAID_MIN_ROWS, min(RAID_MAX_ROWS_FLOOR, RAID_ROWS_PER_MODULE * len(mods)))
+
+
+def raid_detail(project_ctx: Optional[Dict[str, Any]]) -> str:
+    """
+    The RAID log's VOLUME / DETAIL requirement, replacing the generic xlsx one
+    ("6-10 sheets ... match the reference's row depth"), which against a one-row
+    template asks for either invented sheets or a one-row log.
+    """
+    n = len([m for m in ((project_ctx or {}).get("in_scope_modules") or []) if m])
+    floor = raid_row_floor(project_ctx)
+    scope = (f"This contract names {n} in-scope modules, so the log needs at least "
+             f"{floor} rows" if n else f"The log needs at least {floor} rows")
+    return (
+        "ONE register sheet named 'RAIDD Log' with the reference's 36 columns, plus "
+        "the Version History sheet. Depth comes from the SOURCE, not the reference: "
+        "the reference is a blank template with a single example row, so its row "
+        "count says nothing about this log. Write one row for every distinct "
+        "assumption, exclusion, dependency, risk, decision and issue the source "
+        f"supports. {scope}; a full SOW typically yields 50-90. Never pad to reach "
+        "a number, and never merge or summarise points to shorten the log.")
+
+
+_RAID_SCOPE_RULE = (
+    "SCOPE RULE — read before planning anything:\n"
+    "The TEMPLATE STRUCTURE above is a blank RAIDD template from a DIFFERENT "
+    "project. Take only its columns, ID pattern and value style. Plan ONE register "
+    "sheet, 'RAIDD Log', plus Version History — never a sheet per module, per RAIDD "
+    "type or per inventory item. Coverage of the research pack's IN-SCOPE INVENTORY "
+    "is expressed as ROWS, with the module in 'Sub Workstream'. The TRACEABILITY map "
+    "must list every source assumption, exclusion, obligation, risk driver, open "
+    "choice and contradiction against the RAIDD type it becomes.\n\n"
+)
+
+
+_RAID_REGISTER_BLOCK = (
+    "RAID LOG — HOW THIS REGISTER IS BUILT (required; these rules replace any "
+    "generic rule elsewhere in this prompt about sheets, Status values or extra "
+    "columns):\n"
+    "This is the baseline RAIDD log (Risks, Assumptions, Issues, Decisions, "
+    "Dependencies) for the engagement in the source input, a contract such as a "
+    "SOW or SP51. Every row is one item a delivery lead tracks from day one.\n\n"
+    "STRUCTURE\n"
+    "  • ONE register sheet named 'RAIDD Log' holding every item, plus the Version "
+    "History sheet. No other sheet: no summary, no Open Items, no tab per module "
+    "or per RAIDD type.\n"
+    "  • Columns: exactly the reference's 36 headers, in its order and spelling. "
+    "Never add, drop, rename or merge a column. Where a rule below says blank, "
+    "write \"\".\n"
+    "  • Rows grouped by RAIDD Type in the order Risk, Assumption, Issue, "
+    "Decision, Dependency; within a type, by Workstream.\n\n"
+    "MINE THE SOURCE — one row per distinct point, never merged, never summarised:\n"
+    "  • Assumption: every assumption the source states (each line of its "
+    "assumptions table is its own row), and every scope exclusion, written as an "
+    "exclusion ('Shift Management is excluded from scope'). An exclusion is an "
+    "Assumption row, never a Status.\n"
+    "  • Dependency: every obligation the plan relies on another party for — "
+    "client data extraction and cleansing, UAT, environments, SAP licences and "
+    "tenants, middleware, third-party vendors, upstream and downstream system "
+    "changes, timely sign-offs.\n"
+    "  • Risk: the delivery risks the facts imply — missing localisation, "
+    "high-complexity interfaces, builds outside SuccessFactors, multi-country "
+    "payroll, client-owned data quality, languages, short hypercare, estimates "
+    "resting on assumptions. 'RAIDD Description' states cause > event > impact; "
+    "the mitigation goes in 'Proposed Recommendation or Impact'.\n"
+    "  • Decision: choices the source leaves open, defers or prices separately.\n"
+    "  • Issue: ONLY a contradiction or gap present in the source today — two "
+    "different employee counts, a country listed in one place and missing in "
+    "another. Quote both values and where each appears. Never invent an issue.\n"
+    "  • Breadth: every in-scope module carries its own items wherever the source "
+    "supports them. Programme-wide items use Workstream '7 - PMO & Governance'.\n\n"
+    "VALUES — one value per cell, spelled exactly as here:\n"
+    "  • ID: IT-1, IT-2, ... one running sequence in row order.\n"
+    "  • Status: Open for every baseline item; Deferred or Closed only where the "
+    "source itself says so. (Allowed: Open, In Progress, Deferred, Closed.)\n"
+    "  • RAIDD Title: one line naming the item; a decision is phrased as a "
+    "question, as in the reference.\n"
+    "  • RAIDD Description: 1-3 sentences carrying the source's own facts and "
+    "figures, ending with where it comes from (e.g. 'Source: Solution Assumptions, "
+    "Integration').\n"
+    "  • Workstream: one of " + " | ".join(RAID_WORKSTREAMS) + ".\n"
+    "  • Sub Workstream: '<n> - <module>' — the in-scope modules numbered in the "
+    "order of the SCOPE CHECKPOINT list, each spelled as the source names it; "
+    "'0 - Programme' for items that are not module-specific.\n"
+    "  • RAIDD Type: Risk | Assumption | Issue | Decision | Dependency.\n"
+    "  • Priority: P1 High | P2 Medium | P3 Low — P1 when the item threatens "
+    "go-live, cost or contractual scope.\n"
+    "  • Impact: High | Medium | Low for Risk, Issue and Dependency; N/A for "
+    "Assumption and Decision.\n"
+    "  • Created: today's date from the VERSION HISTORY line, as dd/mm/yyyy. "
+    "Created By: Accenture PMO.\n"
+    "  • Next Steps/Comments: 'Next Steps: 1 - <action>. 2 - <action>.' — "
+    "concrete actions, each naming the role that takes it.\n"
+    "  • Proposed Recommendation or Impact: the mitigation (Risk), the "
+    "recommended option (Decision), the consequence if it does not hold "
+    "(Assumption, Dependency), the resolution path (Issue).\n"
+    "  • Owner/Decision Maker, Facilitator, Stakeholder involvement: role titles "
+    "('Client HR Lead', 'Accenture Payroll Lead'), never personal names.\n"
+    "  • Subtopic: the process area within the module ('Time Off accruals', "
+    "'Payroll statutory reporting').\n"
+    "  • Discovery Point: Baseline.\n"
+    "  • Decision Type (For Decision Only): Key Design Decision (solution choice) "
+    "or Project Decision (commercial or plan choice) for a Decision; N/A "
+    "otherwise.\n"
+    "  • Request: Decision for a Decision; Action for a Risk, Issue or "
+    "Dependency; Confirm for an Assumption.\n"
+    "  • Dependent Workstream (For Dependency only): the Workstream that waits on "
+    "it, for a Dependency; blank otherwise.\n"
+    "  • Associated Milestone (For Dependency only): the source's phase or "
+    "milestone the dependency gates ('UAT', 'Mock Conversion 1', 'Go-Live'), for a "
+    "Dependency; N/A otherwise.\n"
+    "  • Wave: the source's wave or release label for the item when it gives "
+    "one; blank otherwise.\n"
+    "  • Market Countries: the countries the item is specific to, "
+    "comma-separated; blank for programme-wide items.\n"
+    "  • Due Date: only when the source states a date for the item, as "
+    "dd/mm/yyyy; blank otherwise.\n"
+    "  • Blank on every row: Next Follow-up Date, Final Decision/Resolution, "
+    "Closure Date, Modified By, Modified, Readiness Critical Path Area, Workplan "
+    "Unique ID, Market Deliverable, Market Response Required, Feedback Provided "
+    "from Market, Feedback Validated by GP Mod.\n"
+    "  • Where the source leaves a value open inside a description, write TBC, "
+    "never TBD.\n"
+)
+
+
+def strict_failure_message(template: str, stage: str, reason: str) -> str:
+    """What the user is told when a STRICT_OUTPUT_NODES document is withheld."""
+    return (
+        f"The {template or 'document'} was not generated, because the {stage} did "
+        f"not complete.\n\n"
+        f"Reason: {reason or 'not reported'}\n\n"
+        f"This document is only delivered when it has been built in full from your "
+        f"input and the reference template. A simplified fallback would be thinner, "
+        f"so it is withheld on purpose.\n\n"
+        f"What to try:\n"
+        f"  • Generate again — timeouts and service errors are usually transient\n"
+        f"  • If it fails again with the same reason, send the reason above to the "
+        f"ProjectZen admin")
+
+
+# ── Onboarding & Communication ───────────────────────────────────────────────
+#
+# The project-team onboarding pack a new member reads in week one. Its reference is
+# a finished 13-slide deck whose layout AND much of whose wording are fixed (agenda,
+# methodology, ways of working, first two weeks), with speaker notes saying which.
+# The generic deck rules were tuned for the Governance Matrix wall chart — "every
+# slide DENSE", a row floor at 120% of the reference, "your scope is larger, plan
+# more rows" — and here they would overfill fixed slots and invent forums and people.
+# About a quarter of the pack (people, the joiner's own details, tool links) is in no
+# SOW, so it comes from the user's request or reads TBC. Everything below replaces
+# the generic deck rules for this node only. Not a knowledge-graph node: cascade has
+# its own 'onboarding-deck'.
+
+def onboarding_deck(node_id: str, output_format: str) -> bool:
+    """The Onboarding & Communication template, as a deck."""
+    return ((node_id or "") == ONBOARDING_NODE
+            and (output_format or "").lower() == "pptx")
+
+
+def reference_slide_labels(grounding_path: str) -> List[str]:
+    """Each reference slide's first line of text, in order; [] when unreadable."""
+    try:
+        if grounding_path and grounding_path.lower().endswith(".pptx"):
+            from authoring import _inspect_pptx
+            return [str(n or "") for n in _inspect_pptx(grounding_path)["names"]]
+    except Exception:
+        pass
+    return []
+
+
+def onboarding_detail(labels: List[str]) -> str:
+    """
+    The onboarding deck's VOLUME / DETAIL requirement, replacing the Governance
+    Matrix one ("Every slide must be DENSE ... plan more rows"), which on a deck of
+    fixed slots asks for content the layout cannot hold.
+    """
+    if labels:
+        order = "\n".join(f"  {i}. {lab or '(untitled)'}" for i, lab in enumerate(labels, 1))
+        count = (f"exactly {len(labels)} slides, one per reference slide, in this "
+                 f"order:\n{order}\n")
+    else:
+        count = "exactly one slide per reference slide, in the reference's order.\n"
+    return (
+        "SLIDE COUNT AND ORDER ARE FIXED BY THE REFERENCE: " + count +
+        "Depth is the reference's too: fill every slot it has, keep the fixed slides' "
+        "wording, and never add rows, boxes or bullets its layout has no room for. "
+        "The detail lives in the facts placed in each slot, not in extra items. "
+        "Express grids as 'table' slides and text as 'bullets' slides. No Version "
+        "History slide — the cover's Version line carries the version.")
+
+
+_ONBOARDING_SCOPE_RULE = (
+    "SCOPE RULE — read before planning anything:\n"
+    "The TEMPLATE STRUCTURE above is the onboarding pack from a DIFFERENT project. "
+    "Keep its slides exactly: one plan entry per reference slide, same order, same "
+    "subject — never a slide per module or per inventory item, and no Version History "
+    "slide. Take this project's facts from the research pack and carry inventory items "
+    "inside the existing slides (modules on the project overview, workstreams on the "
+    "team structure). For every slide, say which content is the reference's fixed "
+    "wording, which comes from the source or the user's request, and which reads TBC "
+    "because neither gives it.\n\n"
+)
+
+
+_ONBOARDING_BLOCK = (
+    "ONBOARDING PACK — HOW THIS DECK IS BUILT (required; these rules replace any "
+    "generic rule elsewhere in this prompt about slide count, density, a sheet or "
+    "section per in-scope item, a Version History section, or placeholders):\n"
+    "This is the onboarding pack a new member of the project team reads in their "
+    "first week: who the client is, what we are delivering, how we deliver, who is "
+    "who, and how we work. It is built from the engagement's contract (SOW / SP51) on "
+    "the reference deck. 'Communication' in its name means its governance-cadence and "
+    "ways-of-working slides; do not add a stakeholder communication plan.\n\n"
+    "SLIDES\n"
+    "  • One slide per reference slide, in the reference's order, each with the same "
+    "subject and kind of content. Never add, merge, split or drop a slide.\n"
+    "  • Each reference slide's speaker notes ('AGENT INSTRUCTIONS') say what is fixed "
+    "and what to fill. Follow them, except where a rule below differs.\n"
+    "  • FIXED slides — those the notes call fixed or Accenture-standard (agenda, "
+    "methodology, ways of working, first two weeks): keep the reference's wording; "
+    "change an item only where the source states a project-specific difference "
+    "(on-site days, client-mandated tools, a different method).\n"
+    "  • The layout is fixed: write each value at the length of the slot it fills.\n\n"
+    "FROM THE SOURCE — exactly as the contract states them\n"
+    "  • Project and client names; modules in scope; countries and any waves or "
+    "phases; employee numbers; integrations (count and middleware); languages; the "
+    "delivery location model; governance checkpoints; hypercare.\n"
+    "  • Out-of-scope areas: name them once on the project overview slide.\n"
+    "  • Where the source gives two figures for one fact, use the one in its scope "
+    "section.\n"
+    "  • A client fact the source does not give (industry, business units, year "
+    "founded, current HR systems) is never guessed: replace that fact tile or "
+    "sentence with one the source does give (payroll countries, integrations, "
+    "languages, modules).\n"
+    "  • Team structure: workstreams follow the in-scope modules, grouped to fit the "
+    "reference's columns (e.g. Core HR & Payroll, Time, Talent, Integration & Data, "
+    "Change & Training). Remove boxes for roles this project does not have.\n"
+    "  • Phase dates only where the source states them; otherwise the phase names "
+    "with any durations the source gives.\n\n"
+    "PEOPLE AND PERSONAL DETAILS — never invented\n"
+    "  • A person's name, email address or phone number appears only where the source "
+    "or the user's request states it. Otherwise write the role title, with 'TBC' for "
+    "the name, email and phone. Never create a plausible-looking name, address or "
+    "number. 'TBC' is the correct value for a fact neither gives — it is not a "
+    "generic placeholder.\n"
+    "  • New joiner: when the user's request names the new joiner (name, role, "
+    "workstream, manager, start date, grade, location), personalise the cover, the "
+    "'you are here' line and the role profile with it. Otherwise address the pack to "
+    "the whole team ('Prepared for: <project> project team'), keep the role profile "
+    "generic, answer the fields the source can (project duration, base location from "
+    "the delivery model) and write TBC for the rest.\n"
+    "  • Tools and access: keep the reference's tool grid. Links, WBS codes, board "
+    "keys and approvers come only from the source or the request, otherwise 'TBC'; a "
+    "tool the source says is not used reads 'Not in use on this project'.\n"
+    "  • Cover date: today's date from the VERSION HISTORY line, written as "
+    "'DD Month YYYY'; Version v1.0.\n\n"
+    "NO TEMPLATE PLACEHOLDERS\n"
+    "  • No square-bracket placeholder from the reference ('[Client Name]', '[Name]', "
+    "'[N]') may remain. Replace each with a source fact, the user's detail or 'TBC', "
+    "or remove the slot as the notes direct. Use TBC, never TBD.\n"
+)
 
 
 def long_cell_budget(node_id: str, output_format: str):
@@ -180,6 +513,11 @@ def _adhoc_quality_blocks(
     t_lower = template.lower()
     n_lower = node_id.lower()
     blocks: list = []
+    # The RAID log keeps the scope checkpoint and replaces the blocks written for
+    # delivery workbooks — see _RAID_REGISTER_BLOCK for why each one conflicts.
+    raid = raid_log(node_id, output_format)
+    # The onboarding deck keeps the scope checkpoint with a deck-shaped ceiling.
+    onboarding = onboarding_deck(node_id, output_format)
 
     # ── Item 05 — Scope checkpoint ────────────────────────────────────────
     # Uses the already-extracted project_ctx (no extra Claude call).
@@ -232,6 +570,33 @@ def _adhoc_quality_blocks(
                     "process rather than by module, follow that and make sure "
                     "every in-scope item appears within it. Do NOT impose a "
                     "sheet-per-module layout the reference does not use. ")
+            if raid:
+                # A RAID log records an exclusion as an Assumption; a Status of
+                # 'Out of Scope' is not one of its lifecycle values.
+                ceiling = (
+                    "  CEILING: an out-of-scope area gets exactly ONE row — an "
+                    "Assumption stating the exclusion — never Status 'Out of "
+                    "Scope' and never detailed risks or decisions about it. "
+                    "Programme-wide items (governance, data, testing, cutover, "
+                    "hypercare) are in scope and belong in the log.\n"
+                    "  Areas that appear only in the reference template do not "
+                    "belong in this log.\n")
+            elif onboarding:
+                # A deck has no Status column to mark; exclusions are named once.
+                ceiling = (
+                    "  CEILING: describe only those items. Name the out-of-scope "
+                    "areas once, on the project overview slide, with no detail — "
+                    "never as a 'Status' value or an extra slide.\n"
+                    "  Modules, countries and roles that appear only in the "
+                    "reference deck are replaced by this project's.\n")
+            else:
+                ceiling = (
+                    "  CEILING: generate detailed content only for those items. "
+                    "For any out-of-scope area, set Status = 'Out of Scope' "
+                    "and include a single placeholder row — do not omit it "
+                    "silently and do not generate detailed content for it.\n"
+                    "  If an area is present in the reference template but absent "
+                    "from the in-scope list, mark it Out of Scope.\n")
             scope_lines.append(
                 "\nSCOPE IS A FLOOR AS WELL AS A CEILING — BOTH ARE ENFORCED:\n"
                 f"  FLOOR: all {len(in_scope)} in-scope items above must be "
@@ -240,12 +605,7 @@ def _adhoc_quality_blocks(
                 "it ships a plan for contracted work that will never be "
                 "scheduled, staffed or costed, and it looks correct while "
                 "doing so.\n"
-                "  CEILING: generate detailed content only for those items. "
-                "For any out-of-scope area, set Status = 'Out of Scope' "
-                "and include a single placeholder row — do not omit it "
-                "silently and do not generate detailed content for it.\n"
-                "  If an area is present in the reference template but absent "
-                "from the in-scope list, mark it Out of Scope.\n"
+                + ceiling +
                 "  BEFORE YOU RETURN: check your output against the numbered "
                 f"list above. If any of the {len(in_scope)} is not covered, "
                 "add it before returning the JSON.\n"
@@ -260,7 +620,8 @@ def _adhoc_quality_blocks(
     # ── Items 01 + 07 — Status tracking for xlsx / docx ──────────────────
     # Instructs Claude to include a Status column so the template layer can
     # apply TBC (amber) / OOS (grey) / Confirmed fills automatically.
-    if output_format in ("xlsx", "docx"):
+    # Not for the RAID log, whose Status is a lifecycle (Open ... Closed).
+    if output_format in ("xlsx", "docx") and not raid:
         blocks.append(
             "DELIVERY QUALITY — STATUS TRACKING (required):\n"
             "For every sheet or table section that contains requirements, "
@@ -286,7 +647,8 @@ def _adhoc_quality_blocks(
     # literally and produced BOTH: 'Comments / Notes' left completely empty
     # and a new 'Notes' column holding every flag. A consultant checking the
     # column the template has always used saw nothing at all.
-    if output_format == "xlsx":
+    # Not for the RAID log: its 36 columns are fixed and it has no notes column.
+    if output_format == "xlsx" and not raid:
         blocks.append(
             "DELIVERY QUALITY — AI-DRAFT FLAGGING (required):\n"
             "For every sheet that contains requirements, test cases, or "
@@ -334,7 +696,11 @@ def _adhoc_quality_blocks(
     #   previous generation wrote '(no map - validate vs Config Workbook)'
     #   and '(no map - Comparison Template)'. Same absence, but one tells a
     #   test lead where to go next and the other is a dead end.
-    if output_format == "xlsx":
+    #
+    # Not for the RAID log: "a row per country" would split one programme risk
+    # into thirteen, and it has no traceability column. Its own block fixes the
+    # value of every categorical column instead.
+    if output_format == "xlsx" and not raid:
         blocks.append(
             "DELIVERY QUALITY — CELL-LEVEL PRECISION (required for xlsx):\n"
             "  • ONE VALUE PER CATEGORICAL CELL. Any column a reader will "
@@ -394,7 +760,8 @@ def _adhoc_quality_blocks(
     # This is the SECOND tab a reader opens. A rollup that contradicts the
     # detail behind it discredits the detail too — and unlike a thin module,
     # it is obvious to anyone who adds up a column.
-    if output_format == "xlsx":
+    # Not for the RAID log, which has no summary sheet.
+    if output_format == "xlsx" and not raid:
         blocks.append(
             "DELIVERY QUALITY — ROLLUP SHEETS MUST RECONCILE (required for xlsx):\n"
             "If you produce any summary, dashboard or coverage sheet that "
@@ -421,7 +788,9 @@ def _adhoc_quality_blocks(
 
     # ── Item 08 — Open items tracking ─────────────────────────────────────
     # Instructs Claude to surface unresolved decisions as a dedicated sheet.
-    if output_format == "xlsx":
+    # Not for the RAID log: open decisions are its own rows, and a second
+    # sheet listing them would duplicate the register.
+    if output_format == "xlsx" and not raid:
         blocks.append(
             "DELIVERY QUALITY — OPEN ITEMS (required for xlsx):\n"
             "Include a sheet named 'Open Items' as the last sheet.\n"
@@ -445,6 +814,14 @@ def _adhoc_quality_blocks(
             "than an absent one: it reads as a finding and gets actioned.\n"
             "  • Do not add a Notes column to this sheet.\n"
         )
+
+    # ── RAID log: the register's own structure and values ────────────────
+    if raid:
+        blocks.append(_RAID_REGISTER_BLOCK)
+
+    # ── Onboarding deck: fixed slides, sourced facts, no invented people ──
+    if onboarding:
+        blocks.append(_ONBOARDING_BLOCK)
 
     # ── Item 03 — RTM-specific: unique IDs, user stories, config ref ─────
     is_rtm = (n_lower in _RTM_NODE_IDS
@@ -487,11 +864,14 @@ async def _enforce_scope(
     sheet_shape: str = "unknown",
     template: str = "",
     allow_new_sheets: bool = True,
+    check_ceiling: bool = True,
 ) -> Dict[str, Any]:
     """
     Check the finished plan against the in-scope list and, if short, send it
     back ONCE with the specific gaps named. `allow_new_sheets=False` keeps the
-    repair inside the plan's existing sheets.
+    repair inside the plan's existing sheets. `check_ceiling=False` skips the
+    'Out of Scope' Status check, for a document that records exclusions as rows
+    of its own (the RAID log's Assumptions).
 
     Why a check and not a stronger instruction: three runs of the same input
     with only prompt wording changing produced 15, 13 and 12 sheets, and the
@@ -621,6 +1001,8 @@ async def _enforce_scope(
         # none of them and carried no 'Out of Scope' status at all. Presence is
         # checkable, so it is checked.
         _oos = [str(x) for x in (project_ctx.get("out_of_scope") or []) if x]
+        if not check_ceiling:
+            _oos = []                    # out_of_scope_gaps() is inert on an empty list
         ceiling = scope_gate.out_of_scope_gaps(plan, _oos, modules)
         if ceiling["needs_repair"]:
             print(f"   [scope-gate] scope ceiling missing — {ceiling['expected']} "
@@ -740,6 +1122,7 @@ async def run(
     Produce a reviewed document plan for one adhoc template.
 
     Returns (plan, model) on success, or None to tell the caller to use the old path.
+    For STRICT_OUTPUT_NODES a failure raises instead, carrying its reason.
 
     Runs inside the ADHOC input budget, so every shared stage it reaches — scope
     extraction, research, generation, review — reads adhoc's limits, while cascade,
@@ -775,6 +1158,8 @@ async def _run(
         from llm_client import complete, usage_scope
         from quality.pipeline import run_quality_pipeline
     except Exception as exc:
+        if strict_output(node_id):
+            raise                     # withheld with its reason, never single-shot
         print(f"   [adhoc] pipeline unavailable ({str(exc)[:100]}); single-shot")
         return None
 
@@ -930,6 +1315,35 @@ async def _run(
             pass
     else:
         project_ctx = prompt_ctx      # no file supplied — the prompt is the brief
+
+    # ── RAID log: depth and shape from the contract, not the blank template ──
+    #
+    # Set here because both depend on the extracted module list. The detail
+    # replaces "6-10 sheets / match the reference's row depth"; the floors replace
+    # MIN_VOLUME's six sheets and 80 rows (min_rows 1 so the one-row Version
+    # History sheet draws no finding); the scope rule replaces the planner's "one
+    # sheet per inventory item", as the deck path above does for decks.
+    if raid_log(node_id, output_format):
+        detail = raid_detail(project_ctx)
+        volume_floors = {"min_items": 1, "min_rows": 1,
+                         "min_total_rows": raid_row_floor(project_ctx)}
+        deck_scope_rule = _RAID_SCOPE_RULE
+        print(f"   [raid] register floor {volume_floors['min_total_rows']} rows "
+              f"({len(project_ctx.get('in_scope_modules') or [])} in-scope modules)")
+
+    # ── Onboarding deck: the reference's slides, at the reference's depth ────
+    #
+    # Replaces what the deck path above set for every referenced deck: the "DENSE
+    # wall chart" detail, the blueprint's "CONSOLIDATE ... DO NOT MULTIPLY SLIDES",
+    # the measured depth hint ("a FLOOR ... expect to exceed them") and the row floor
+    # at 120% of the reference. The only floor kept is the slide count: a plan that
+    # drops a fixed slide is sent back for it.
+    if onboarding_deck(node_id, output_format):
+        _labels = reference_slide_labels(grounding_path)
+        detail = onboarding_detail(_labels)
+        volume_floors = {"min_items": len(_labels) or 2}
+        deck_scope_rule = _ONBOARDING_SCOPE_RULE
+        print(f"   [onboarding] {len(_labels)} reference slides, kept in order")
 
     # Raw source text, delivered exactly as run_new_cascade delivers its root document.
     # Adhoc's own limit — no longer cascade's MAX_SOURCE_CHARS, which this used to import,
@@ -1132,6 +1546,7 @@ async def _run(
             stream_generate=stream_generate, sheet_shape=_sheet_shape,
             template=template,
             allow_new_sheets=not register_workbook(node_id, output_format),
+            check_ceiling=not raid_log(node_id, output_format),
         )
         return plan, model
     except Exception as exc:
@@ -1152,10 +1567,16 @@ async def _run(
         import traceback
         print(f"   [adhoc] pipeline failed: {type(exc).__name__}: {str(exc)[:160]}")
         print("   " + "\n   ".join(traceback.format_exc().strip().splitlines()[-4:]))
-        print("   [adhoc] falling back to single-shot generation")
+        _strict = strict_output(node_id)
+        print("   [adhoc] " + ("withheld: this template is never downgraded" if _strict
+                              else "falling back to single-shot generation"))
         try:
             import runlog
             runlog.record_error(exc, where="adhoc_pipeline")
         except Exception:
             pass
+        # A STRICT_OUTPUT_NODES template is never downgraded to the single-shot
+        # path; app.py turns this into a refusal that tells the user why.
+        if _strict:
+            raise exc
         return None

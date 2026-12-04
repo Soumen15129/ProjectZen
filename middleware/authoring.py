@@ -1153,10 +1153,126 @@ single total. Avoid all of that:
    reference analysis. No default styling anywhere.
 """
 
+# The RAID log is a REGISTER, not a schedule, so the rules above are wrong for it: it
+# has no start date to drive, no WORKDAY chain, no summary rows, and its Status is a
+# lifecycle (Open ... Closed) that the Confirmed/TBC list does not contain. The header
+# colour is stated here because analyse_reference() cannot read theme colours (it
+# prints "#'str'>" for this reference); #0F9ED5 is its theme accent4, resolved by hand.
+_RAID_XLSX_MODEL_RULES = """
+BUILD THE RAIDD LOG AS A WORKING REGISTER
+This workbook is a register, not a schedule: there is no driver cell, no date chain,
+no summary row and no formula. What makes it usable is that every column filters and
+sorts cleanly and every long text reads without resizing anything. Where these rules
+and the REFERENCE ANALYSIS differ, these rules win: the analysis cannot read the
+header's theme colour (it prints '#'str'>'), its #FFFF00 fill marks the reference's
+example row only, and its US date formats are replaced by dd/mm/yyyy.
+
+1. ONE REGISTER SHEET, EXACT COLUMNS.
+   Sheet 'RAIDD Log' first, headers on row 1, in the contract's order and spelling,
+   data from row 2. No title row or banner above the header, and no extra columns.
+   Any other contract sheet (Version History) follows, with the same header style.
+
+2. HEADER ROW — the reference's own style.
+   Solid fill #0F9ED5; font Aptos Narrow 11, bold, black; thin borders; wrap text;
+   vertical centre; row height enough for the wrapped headers (about 45).
+   Freeze panes at D2, so ID, Status and Title stay visible while scrolling.
+   AutoFilter over the header row and every data row.
+
+3. DATA ROWS — Accenture purple banding.
+   Font Aptos Narrow 11, black; thin borders on every cell; wrap text; vertical top.
+   Band the rows with ONE conditional-formatting rule over the data range
+   (A2 to the last column and last data row): formula `MOD(ROW(),2)=0`, solid fill
+   #F0DFFB. Rows 2, 4, 6 ... are light purple, the others stay white, and the banding
+   survives sorting and filtering. No static fills on data cells, and never #FFFF00.
+   Add a second rule on the 'Priority' column only: cell equals "P1 High" -> bold font.
+
+4. COLUMN WIDTHS — the reference's, made readable (in the reference column order):
+   A 8, B 12, C 52, D 105, E 11, F 15, G 8, H 10, I 18, J 11, K 9, L 10, M 10, N 17,
+   O 40, P 41, Q 23, R 20, S 9, T 20, U 22, V 14, W 29, X 9, Y 40, Z 38, AA 12,
+   AB 11, AC 12, AD 25, AE 18, AF 17, AG 16, AH 23, AI 27, AJ 27.
+
+5. TYPED DATES, NEVER TEXT.
+   'Created': parse the contract's dd/mm/yyyy and write a datetime carrying the
+   current build time, number_format 'dd/mm/yyyy hh:mm'. 'Due Date', 'Next Follow-up
+   Date', 'Closure Date' and 'Modified': a date with number_format 'dd/mm/yyyy' where
+   the contract has a value; an empty cell where it does not. Never write a date as
+   text, and never write a 'DD/MM/YYYY' placeholder.
+
+6. LINE BREAKS IN NEXT STEPS.
+   The contract's text is single-line. In 'Next Steps/Comments', put 'Next Steps:' on
+   the first line and start each numbered step ('1 - ', '2 - ', ...) on a new line,
+   using '\\n' in the cell value. Change no words.
+
+7. DROPDOWNS (data validation), each over its column's data rows plus 200 spare rows
+   for items added later, with exactly these lists:
+     Status                            Open,In Progress,Deferred,Closed
+     RAIDD Type                        Risk,Assumption,Issue,Decision,Dependency
+     Priority                          P1 High,P2 Medium,P3 Low
+     Impact                            High,Medium,Low,N/A
+     Request                           Decision,Action,Confirm
+     Decision Type (For Decision Only) Key Design Decision,Project Decision,N/A
+     Workstream                        1 - Process,2 - Technology,3 - Data Migration,4 - Integration,5 - Testing,6 - Change & Training,7 - PMO & Governance
+   Find each column by its header text, not by position.
+
+8. VERIFY BEFORE YOU FINISH.
+   Re-open the output and assert: row 1 equals the contract's headers exactly; the
+   data row count equals the contract's; every 'Created' cell is a datetime; no cell
+   anywhere has fill FFFF00; freeze_panes is D2; the auto filter is set; all seven
+   dropdowns exist. Print those results.
+"""
+
+# Model rules chosen by node id, for documents the default rules do not describe.
+# Every other xlsx keeps _XLSX_MODEL_RULES.
+_XLSX_RULES_BY_NODE = {"raid-log": _RAID_XLSX_MODEL_RULES}
+
+# The onboarding pack is cloned like any deck, but its slide set is fixed — every
+# slide is kept, in order — and its reference carries 'AGENT INSTRUCTIONS' speaker
+# notes and bracketed placeholders that must never reach the new joiner. Appended to
+# _DECK_CLONE_RULES, whose numbering it continues.
+_ONBOARDING_DECK_RULES = """
+ONBOARDING PACK — ADDITIONAL RULES FOR THIS DECK
+8. KEEP EVERY SLIDE, IN ORDER.
+   The contract has one entry per reference slide. Repopulate each reference slide
+   with its entry; never delete, duplicate or reorder a slide. Fixed slides (agenda,
+   methodology, ways of working, first two weeks) keep the reference's wording except
+   where the contract changes an item.
+
+9. FIT EACH SLOT.
+   Every text box keeps its position, size and font. If a value is longer than its
+   box holds, shorten the wording, or reduce that box's font size — never below 9 pt
+   — and never let text run outside its box. Where the contract has fewer items than
+   the reference has slots (team boxes, contact rows, checklist lines), delete the
+   surplus shapes together with their connector lines; leave no empty box.
+
+10. SPEAKER NOTES.
+   Every reference slide carries 'AGENT INSTRUCTIONS' in its notes. Replace each
+   slide's notes with one or two plain sentences a presenter would say about that
+   slide. No note may contain 'AGENT INSTRUCTIONS'.
+
+11. NO PLACEHOLDERS.
+   No square-bracket text from the reference may remain on any slide ('[Client Name]',
+   '[Name]', '[email]', '[N]'). Values the contract does not give read 'TBC', exactly
+   as the contract writes them.
+
+12. PAGE NUMBERS.
+   Footers that read '<n> / <total>' carry the real slide number and slide count.
+
+13. VERIFY BEFORE YOU FINISH.
+   Re-open the output and assert: the slide count equals the contract's; no
+   '[...]' placeholder from the reference remains in any shape; no notes contain
+   'AGENT INSTRUCTIONS'. Print those results.
+"""
+
+# Deck rules appended by node id, and decks whose slide count is fixed by the
+# reference (no extra or continuation slides). Every other deck is unchanged.
+_DECK_RULES_BY_NODE = {"onboarding-comms": _ONBOARDING_DECK_RULES}
+_FIXED_COUNT_DECK_NODES = frozenset({"onboarding-comms"})
+
 
 def build_brief(plan: Dict[str, Any], output_format: str, node_label: str,
                 reference_name: str, expect: Dict[str, Any],
-                reference_analysis: str = "", workdir: str = "") -> str:
+                reference_analysis: str = "", workdir: str = "",
+                node_id: str = "") -> str:
     fmt = (output_format or "").lower()
     lib = _LIB_FOR_FORMAT.get(fmt, "openpyxl")
     out_name = f"output.{fmt}"
@@ -1235,11 +1351,12 @@ def build_brief(plan: Dict[str, Any], output_format: str, node_label: str,
         inspect_step = "1. (No reference to inspect.)\n"
 
     if fmt == "xlsx":
-        model_rules = _XLSX_MODEL_RULES
+        model_rules = _XLSX_RULES_BY_NODE.get(node_id or "", _XLSX_MODEL_RULES)
     elif _is_deck and reference_name:
-        model_rules = _DECK_CLONE_RULES
+        model_rules = _DECK_CLONE_RULES + _DECK_RULES_BY_NODE.get(node_id or "", "")
     else:
         model_rules = ""
+    fixed_count = _is_deck and (node_id or "") in _FIXED_COUNT_DECK_NODES
 
     per_sheet = ""
     names = expect.get("names") or []
@@ -1255,7 +1372,15 @@ def build_brief(plan: Dict[str, Any], output_format: str, node_label: str,
     # RACI onto one page by dropping 19 rows of activities. Losing content to protect a
     # slide count is the wrong trade for this deliverable.
     count_rule = ""
-    if _is_deck:
+    if fixed_count:
+        # The slide set is the reference's: no consolidation, no continuation pages.
+        want_c = int(expect.get("containers") or 0)
+        count_rule = (
+            f"THE SLIDE SET IS FIXED. Exactly {want_c} slides — one per entry in the "
+            f"content contract, which mirrors the reference slide for slide. Every "
+            f"entry's content appears on its own slide; never drop or summarise it "
+            f"away, and never move it to an extra or continuation slide.\n\n")
+    elif _is_deck:
         want_c = int(expect.get("containers") or 0)
         count_rule = (
             f"TWO PRIORITIES, IN THIS ORDER. Apply the second only after the first is "
@@ -1322,7 +1447,11 @@ def build_brief(plan: Dict[str, Any], output_format: str, node_label: str,
         f"objects rather than strings. Fix and re-run until it passes. Do not report "
         f"success without having verified it.\n\n"
         f"ACCEPTANCE CHECKLIST — rejected unless all hold:\n"
-        + (f"- Between {expect.get('containers', 0)} and "
+        + (f"- Exactly {expect.get('containers', 0)} slides, in the reference's order.\n"
+           f"- NOTHING from the content contract has been dropped or summarised away "
+           f"to save space. This is checked row by row.\n"
+           if fixed_count else
+           f"- Between {expect.get('containers', 0)} and "
            f"{int(expect.get('containers') or 0) + 2} slides. Use the extra pages if "
            f"they let you carry more real detail; more than "
            f"{int(expect.get('containers') or 0) + 2} is a rejection.\n"
@@ -1348,6 +1477,82 @@ def build_brief(plan: Dict[str, Any], output_format: str, node_label: str,
         f"- Do not ask questions; you have everything you need. Work to completion.\n"
         f"- When done, reply with one line: sheets, total rows, and formula count.\n"
     )
+
+
+# ── Node-specific finishing, once a file has passed validate() ──────────────
+
+_BRACKET_RE = re.compile(r"\[[^\[\]\n]{1,60}\]")
+
+
+def _deck_texts(prs) -> List[str]:
+    """Every slide text in a deck: text boxes, table cells and grouped shapes."""
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    out: List[str] = []
+
+    def walk(shapes):
+        for sh in shapes:
+            if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                walk(sh.shapes)
+                continue
+            if getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+                out.append(sh.text_frame.text)
+            if getattr(sh, "has_table", False) and sh.has_table:
+                out.extend(c.text for r in sh.table.rows for c in r.cells)
+
+    for slide in prs.slides:
+        walk(slide.shapes)
+    return out
+
+
+def _finish_onboarding_deck(path: str, reference: str) -> Tuple[bool, str]:
+    """
+    Two guarantees the brief asks the agent for and Python enforces:
+      * the reference's 'AGENT INSTRUCTIONS' speaker notes never ship — any that
+        survived are cleared; presenter notes the agent wrote are kept;
+      * no bracketed placeholder FROM THE REFERENCE ('[Client Name]', '[Name]', '[N]')
+        is left on a slide. Such a deck is unfinished, so it is rejected with the
+        placeholders named. Only the reference's own tokens count, so bracketed text
+        the project genuinely contains can never trip it.
+    """
+    from pptx import Presentation
+    prs = Presentation(path)
+    cleared = 0
+    for slide in prs.slides:
+        if not slide.has_notes_slide:
+            continue
+        tf = slide.notes_slide.notes_text_frame
+        if tf is not None and "AGENT INSTRUCTIONS" in (tf.text or "").upper():
+            tf.text = ""
+            cleared += 1
+    if cleared:
+        prs.save(path)
+
+    ref_tokens = set()
+    if reference and os.path.exists(reference):
+        ref_tokens = {m for t in _deck_texts(Presentation(reference))
+                      for m in _BRACKET_RE.findall(t)}
+    left = sorted({m for t in _deck_texts(Presentation(path))
+                   for m in _BRACKET_RE.findall(t)} & ref_tokens)
+    if left:
+        return False, (f"{len(left)} placeholder(s) from the reference were left on "
+                       f"the slides: {', '.join(left[:8])}")
+    return True, (f"cleared {cleared} reference instruction note(s)" if cleared else "")
+
+
+_NODE_FINISHERS = {"onboarding-comms": _finish_onboarding_deck}
+
+
+def _node_finish(node_id: str, path: str, output_format: str,
+                 reference: str) -> Tuple[bool, str]:
+    """(ok, note). Every node without a finisher passes untouched, file unopened."""
+    fn = _NODE_FINISHERS.get(node_id or "")
+    if fn is None or (output_format or "").lower() != "pptx":
+        return True, ""
+    try:
+        return fn(path, reference)
+    except Exception as e:
+        # Fails CLOSED: these documents are withheld rather than shipped unchecked.
+        return False, f"final check could not run ({type(e).__name__}: {str(e)[:100]})"
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -1430,7 +1635,7 @@ async def author_document(
                     shutil.copy2(grounding_path, sandbox / reference_name)
 
         brief = build_brief(plan, fmt, node_label, reference_name, expect,
-                            ref_analysis, workdir=str(sandbox))
+                            ref_analysis, workdir=str(sandbox), node_id=node_id)
 
         from llm_client import author_file, usage_scope, usage_summary
         scope = f"authoring/{run_id or 'run'}"
@@ -1508,6 +1713,10 @@ async def author_document(
                         p_ok, p_why = False, ("no reference available to verify a "
                                               "partial file against")
                 if p_ok:
+                    f_ok, f_why = _node_finish(node_id, str(partial), fmt, grounding_path)
+                    if not f_ok:
+                        p_ok, p_why = False, f_why
+                if p_ok:
                     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(partial, out_path)
                     p_stats.update(_cost(scope))
@@ -1538,6 +1747,14 @@ async def author_document(
 
         if not accepted:
             return False, reason, stats
+
+        # Node-specific guarantees (the onboarding deck's notes and placeholders).
+        # A no-op for every other node.
+        f_ok, f_why = _node_finish(node_id, str(produced), fmt, grounding_path)
+        if not f_ok:
+            return False, f_why, stats
+        if f_why:
+            stats["finish"] = f_why
 
         # Only now does the authored file replace what templates.py would have made.
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
