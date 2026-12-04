@@ -925,6 +925,37 @@ async def _route_generate(req: GenerateRequest, request: Request):
             f"{_tmpl_name or 'this template'} → Reference File\n"
             "  • This page — Adhoc Generate → 03 Reference File (Style & Structure)"))
 
+    # ── A STRICT TEMPLATE IS BUILT IN FULL OR NOT AT ALL (RAID log, onboarding) ─
+    #
+    # Templates in adhoc_pipeline.STRICT_OUTPUT_NODES are never downgraded — no
+    # single-shot plan, no plain renderer; a failure is refused with its reason
+    # (see the pipeline and authoring steps below). These two missing inputs make
+    # the full build impossible from the start, so they are refused here, before
+    # anything is spent. Every other template is untouched.
+    try:
+        import adhoc_pipeline as _ap
+        _strict = _ap.strict_output(req.nodeId or "")
+    except Exception:
+        _strict = False
+    _strict_name = _tmpl_name or "document"
+    if _strict and not grounding_path:
+        raise HTTPException(400, (
+            f"No reference template is attached, so the {_strict_name} cannot be "
+            f"built. Its columns, ID pattern and value style come from the "
+            f"reference, and without one the result would follow no agreed format.\n\n"
+            "Attach a reference in either place:\n"
+            "  • Admin — Template Config (Adhoc) → "
+            f"{_strict_name} → Reference File\n"
+            "  • This page — Adhoc Generate → 03 Reference File (Style & Structure)"))
+    if _strict and not input_text.strip():
+        raise HTTPException(400, (
+            f"No contract is attached, so the {_strict_name} cannot be built. Its "
+            "content is drawn from the source document — scope, modules, countries, "
+            "assumptions and responsibilities — and a document written from the "
+            "prompt alone would be invented.\n\n"
+            "Attach the SOW or SP51 under Adhoc Generate → 02 Input File, then "
+            "generate again."))
+
     # Admin guidance leads, the user's own prompt follows and therefore wins on any
     # point they contradict — the user is describing their project, the admin is
     # describing the house style.
@@ -972,7 +1003,19 @@ async def _route_generate(req: GenerateRequest, request: Request):
             from quality.refusal import is_refusal
             if is_refusal(_pe):
                 raise HTTPException(503, str(_pe)[:300])
+            if _strict:
+                raise HTTPException(503, _ap.strict_failure_message(
+                    _strict_name,
+                    "quality pipeline (research, planning, writing and review)",
+                    f"{type(_pe).__name__}: {str(_pe)[:200]}"))
             print(f"   [adhoc] pipeline error ({str(_pe)[:110]}); single-shot")
+
+    if plan is None and _strict:
+        # Reached only when the pipeline never ran (no "Template:" line, or a format
+        # it does not serve). The single-shot path below is what this refuses.
+        raise HTTPException(503, _ap.strict_failure_message(
+            _strict_name, "quality pipeline",
+            "it did not run for this request"))
 
     if plan is None:
         plan = await get_content_plan(
@@ -1103,6 +1146,24 @@ async def _route_generate(req: GenerateRequest, request: Request):
                     _rl2.record_error(_ae, where="authoring")
                 except Exception:
                     pass
+
+        if not _authored and _strict:
+            # A strict template is never handed to the plain renderer: its file would
+            # carry the right rows but none of the register's formatting, dropdowns or
+            # typed dates — thinner than what the user asked for, and withheld.
+            try:
+                import runlog as _rl6
+                _rl6.emit("strict_refused", stage="authoring",
+                          reason=_author_why or "authoring was not attempted",
+                          rows_planned=sum(len(s.get("rows") or [])
+                                           for s in (plan.get("sheets") or [])
+                                           if isinstance(s, dict)))
+            except Exception:
+                pass
+            raise HTTPException(503, _ap.strict_failure_message(
+                _strict_name, "file builder",
+                _author_why or ("it is switched off for this format"
+                                if pipeline_model else "the quality pipeline did not run")))
 
         if not _authored:
             # ── A DECK IS CLONED FROM ITS REFERENCE, OR IT IS NOT PRODUCED ──────
